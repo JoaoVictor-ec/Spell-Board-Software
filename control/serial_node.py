@@ -1,79 +1,97 @@
-#NÃO TA PRONTO AINDA, TO ESPERANDO AVANÇAR UM POUCO DO ARDUINO/PLOTTER PRA FAZER FICA MAIS PRA INTEGRAÇÃO DO MARCO 5/4
 import time
+import glob
 import zmq
 import serial
 
-# config de porta serial, acho que vou mudar isso depois pro esquema que fiz em comunicação de dados
-SERIAL_PORT = '/dev/ttyUSB0' 
 BAUD_RATE = 115200
-############################################################## a partir desse pornto as coiass que não são abobrinha são os sockets e os prints
+
+def encontrar_porta_arduino():
+    """Procura automaticamente se o Arduino está em ttyUSB ou ttyACM."""
+    portas = glob.glob('/dev/ttyUSB*') + glob.glob('/dev/ttyACM*')
+    return portas[0] if portas else None
+
 def uci_to_coordinates(uci_move):
     """
     Placeholder Function: Converts 'e2e4' to physical XY positions.
-    In the future, you will add the millimeter spacing logic of your board here.
     """
     origem = uci_move[:2]
     destino = uci_move[2:]
-    return f"MOVE_FROM_{origem}_TO_{destino}"
+    return f"M,{origem},{destino}"
 
 def main():
     context = zmq.Context()
 
-    # Listens for validated moves coming from the verifier
+    # Escuta as validações vindas do verifier.py
     sub_verified = context.socket(zmq.SUB)
     sub_verified.connect("ipc:///tmp/verified_state.ipc")
     sub_verified.setsockopt_string(zmq.SUBSCRIBE, "ENGINE_MOVE_VALIDATED")
+    sub_verified.setsockopt_string(zmq.SUBSCRIBE, "INVALID_MOVE")
 
-    # Sends events back to the State Machine (Warns that the Arduino has finished)
-    pub_machine = context.socket(zmq.PUB)
-    pub_machine.connect("ipc:///tmp/verified_state.ipc") # Uses the same bus as the verifier
+    # Canal próprio para avisar a state_machine (sem conflitar com o verifier)
+    pub_robot = context.socket(zmq.PUB)
+    pub_robot.bind("ipc:///tmp/robot_status.ipc")
 
-    # Tries to connect to the Arduino, if it fails, enters Simulation Mode
+    # Tenta conectar no Arduino
     arduino = None
-    try:
-        arduino = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=1)
-        print(f"[SERIAL] Connected to Arduino on port {SERIAL_PORT}")
-        time.sleep(2) # Time for the Arduino to restart after serial connection
-    except Exception as e:
-        print(f"[SERIAL] Arduino not found on {SERIAL_PORT}. Running in SIMULATION MODE.")
+    porta = encontrar_porta_arduino()
+    
+    if porta:
+        try:
+            arduino = serial.Serial(porta, BAUD_RATE, timeout=1)
+            print(f"[SERIAL] Conectado ao Arduino na porta {porta}", flush=True)
+            time.sleep(2)  # Aguarda o auto-reset do Arduino ao abrir a serial
+            
+            # Dispara o bipe de inicialização ('I') para confirmar boot e conexão USB
+            arduino.write(b'I')
+            print("[SERIAL] Sinal de inicialização ('I') enviado ao buzzer!", flush=True)
+        except Exception as e:
+            print(f"[SERIAL ERRO] Falha ao abrir {porta}: {e}", flush=True)
+            arduino = None
+    else:
+        print("[SERIAL] Nenhum Arduino encontrado na USB. Rodando em MODO SIMULAÇÃO.", flush=True)
 
-    print("[SERIAL] Serial Node started and waiting for moves...")
+    print("[SERIAL] Nó Serial pronto e aguardando eventos...", flush=True)
 
     while True:
         try:
             msg = sub_verified.recv_string()
-            
-            if msg.startswith("ENGINE_MOVE_VALIDATED"):
+
+            # 1. Jogada Ilegal do Jogador -> Bipe de Erro ('E')
+            if msg.startswith("INVALID_MOVE"):
+                print("[SERIAL] Jogada inválida detectada! Enviando 'E' para o buzzer...", flush=True)
+                if arduino:
+                    arduino.write(b'E')
+                else:
+                    print("[SERIAL SIMULAÇÃO] *BEEP LONGO DE ERRO*", flush=True)
+
+            # 2. Jogada Validada da Engine -> Futuro movimento do robô
+            elif msg.startswith("ENGINE_MOVE_VALIDATED"):
                 _, data = msg.split(" ", 1)
                 uci_move, fen = data.split("|")
                 
-                print(f"\n[SERIAL] Received command to move: {uci_move}")
+                print(f"\n[SERIAL] Comando de movimento recebido: {uci_move}", flush=True)
                 comando_fisico = uci_to_coordinates(uci_move)
                 
                 if arduino:
-                    # Sends to the physical Arduino
                     arduino.write(f"{comando_fisico}\n".encode('utf-8'))
-                    print(f"[SERIAL] Sent to Arduino: {comando_fisico}")
+                    print(f"[SERIAL] Enviado ao Arduino: {comando_fisico}", flush=True)
                     
-                    # Keeps reading the response until the Arduino sends a "DONE" (example)
-                    while True:
-                        resposta = arduino.readline().decode('utf-8').strip()
+                    # Aguarda o Arduino confirmar que terminou o movimento
+                    inicio = time.time()
+                    while time.time() - inicio < 15:  # Timeout de segurança de 15s
+                        resposta = arduino.readline().decode('utf-8', errors='ignore').strip()
                         if resposta == "DONE":
                             break
-                        time.sleep(0.1)
+                        time.sleep(0.05)
                 else:
-                    # Simulation Mode: Pretends the arm took 3 seconds to move
-                    print(f"[SERIAL SIMULATION] Moving the robot physically... ({comando_fisico})")
-                    time.sleep(3) 
+                    print(f"[SERIAL SIMULAÇÃO] Movendo peça... ({comando_fisico})", flush=True)
+                    time.sleep(2)
 
-                print("[SERIAL] Movement completed!")
-                
-                # Publishes to the ZMQ bus that the robot has finished, 
-                # so the state_machine can return the turn to the player.
-                pub_machine.send_string("ROBOT_DONE")
+                print("[SERIAL] Movimento concluído!", flush=True)
+                pub_robot.send_string("ROBOT_DONE")
 
         except Exception as e:
-            print(f"[SERIAL ERROR]: {e}")
+            print(f"[SERIAL ERRO NO LOOP]: {e}", flush=True)
             time.sleep(0.1)
 
 if __name__ == "__main__":
