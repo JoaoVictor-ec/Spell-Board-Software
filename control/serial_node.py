@@ -2,17 +2,22 @@ import time
 import zmq
 import serial
 
-# Portas fixadas via regra udev (/etc/udev/rules.d/99-arduinos.rules)
+# Portas fixadas via regra udev na Raspberry Pi
 PORTA_GRBL = '/dev/arduino_grbl'
 PORTA_IO = '/dev/arduino_io'
 BAUD_RATE = 115200
 
 # =====================================================================
-# CALIBRAÇÃO FÍSICA DO TABULEIRO (Ajustar conforme as medidas reais)
+# CALIBRAÇÃO FÍSICA DO TABULEIRO (5 cm = 50 mm por casa -> 400x400 mm)
 # =====================================================================
-TAMANHO_CASA_MM = 40.0    # Tamanho de cada quadrado em mm
-OFFSET_X_MM = 10.0        # Distância da origem (0,0) até o centro da casa 'a1' em X
-OFFSET_Y_MM = 10.0        # Distância da origem (0,0) até o centro da casa 'a1' em Y
+TAMANHO_CASA_MM = 50.0    # Cada quadrado tem 5 cm (50 mm)
+MEIA_CASA_MM = TAMANHO_CASA_MM / 2.0  # 25.0 mm (distância do centro até o corredor)
+
+# Distância da origem (0,0) até o centro da casa 'a1'
+# Se o (0,0) ficar na quina exata do tabuleiro 40x40, o centro de 'a1' é 25.0 mm
+OFFSET_X_MM = 25.0        
+OFFSET_Y_MM = 25.0        
+
 VELOCIDADE_ARRASTO = 800  # Velocidade controlada (F800 mm/min) com o eletroímã ligado
 
 
@@ -25,8 +30,48 @@ def uci_para_mm(casa):
     return round(x, 2), round(y, 2)
 
 
+def calcular_rota_segura(x_orig, y_orig, x_dest, y_dest):
+    """
+    Gera lista de pontos intermediários (X, Y) usando navegação em meia-grade
+    pelos corredores entre as casas para evitar colisões com outras peças.
+    """
+    dx = x_dest - x_orig
+    dy = y_dest - y_orig
+
+    # Se o movimento for apenas reto (mesma coluna ou mesma linha), vai direto
+    if dx == 0 or dy == 0:
+        return [(x_dest, y_dest)]
+
+    # Para movimentos diagonais ou em 'L' (Cavalo), navega pelos corredores (meia-casa):
+    passo_x = MEIA_CASA_MM if dx > 0 else -MEIA_CASA_MM
+    passo_y = MEIA_CASA_MM if dy > 0 else -MEIA_CASA_MM
+
+    # 1. Sai do centro da casa de origem para o corredor mais próximo
+    corredor_x_ini = round(x_orig + passo_x, 2)
+    corredor_y_ini = round(y_orig + passo_y, 2)
+
+    # 2. Vai pelo corredor até a borda da casa de destino
+    corredor_x_fim = round(x_dest - passo_x, 2)
+    corredor_y_fim = round(y_dest - passo_y, 2)
+
+    pontos = [
+        (corredor_x_ini, corredor_y_ini),  # Entra na interseção do corredor
+        (corredor_x_fim, corredor_y_ini),  # Percorre o corredor horizontal
+        (corredor_x_fim, corredor_y_fim),  # Percorre o corredor vertical
+        (x_dest, y_dest)                   # Entra no centro da casa final
+    ]
+
+    # Remove pontos duplicados consecutivos (caso o deslocamento seja de apenas 1 casa na diagonal)
+    rota_limpa = []
+    for p in pontos:
+        if not rota_limpa or rota_limpa[-1] != p:
+            rota_limpa.append(p)
+
+    return rota_limpa
+
+
 def enviar_grbl(ser, comando):
-    """Envia uma linha de G-code para o GRBL e aguarda a confirmação 'ok'."""
+    """Envia uma linha de G-code para o GRBL e aguarda o 'ok'."""
     if not ser:
         print(f"[GRBL SIMULAÇÃO] -> {comando}", flush=True)
         return
@@ -44,10 +89,10 @@ def enviar_grbl(ser, comando):
 def aguardar_parada_grbl(ser):
     """Consulta '?' em tempo real e aguarda o status voltar de 'Run' para 'Idle'."""
     if not ser:
-        time.sleep(1.0)
+        time.sleep(0.3)
         return
 
-    time.sleep(0.1)  # Pequena pausa para garantir que o GRBL iniciou o movimento
+    time.sleep(0.1)
     while True:
         ser.write(b'?')
         status = ser.readline().decode('utf-8', errors='ignore').strip()
@@ -73,13 +118,11 @@ def enviar_io(ser, byte_cmd):
 def main():
     context = zmq.Context()
 
-    # Subscreve nos tópicos de validação e jogadas da engine
     sub_verified = context.socket(zmq.SUB)
     sub_verified.connect("ipc:///tmp/verified_state.ipc")
     sub_verified.setsockopt_string(zmq.SUBSCRIBE, "ENGINE_MOVE_VALIDATED")
     sub_verified.setsockopt_string(zmq.SUBSCRIBE, "INVALID_MOVE")
 
-    # Publica quando o robô concluir o movimento físico
     pub_robot = context.socket(zmq.PUB)
     pub_robot.bind("ipc:///tmp/robot_status.ipc")
 
@@ -87,40 +130,37 @@ def main():
     arduino_io = None
     try:
         arduino_io = serial.Serial(PORTA_IO, BAUD_RATE, timeout=1)
-        time.sleep(2)  # Aguarda reset automático da serial do Arduino
+        time.sleep(2)
         arduino_io.reset_input_buffer()
         print(f"[SERIAL] Arduino I/O conectado em {PORTA_IO}", flush=True)
-        enviar_io(arduino_io, b'I')  # Dispara bipe de 2,5s confirmando boot
+        enviar_io(arduino_io, b'I')
     except Exception as e:
         print(f"[SERIAL] Arduino I/O não encontrado ({e}). Modo simulação ativo.", flush=True)
 
-    # 2. Conecta ao Arduino do GRBL (Controle dos motores XY)
+    # 2. Conecta ao Arduino do GRBL (Motores XY)
     arduino_grbl = None
     try:
         arduino_grbl = serial.Serial(PORTA_GRBL, BAUD_RATE, timeout=1)
-        time.sleep(2)  # Aguarda inicialização do firmware GRBL
+        time.sleep(2)
         arduino_grbl.reset_input_buffer()
         print(f"[SERIAL] GRBL conectado em {PORTA_GRBL}", flush=True)
 
-        # Configuração inicial do GRBL
-        enviar_grbl(arduino_grbl, "$X")   # Destrava alarmes (troque por "$H" se usar fim de curso)
-        enviar_grbl(arduino_grbl, "G21")  # Define unidade em milímetros
-        enviar_grbl(arduino_grbl, "G90")  # Define coordenadas absolutas
+        enviar_grbl(arduino_grbl, "$X")   # Destrava alarmes (trocar por "$H" quando houver fim de curso)
+        enviar_grbl(arduino_grbl, "G21")  # Milímetros
+        enviar_grbl(arduino_grbl, "G90")  # Coordenadas absolutas
     except Exception as e:
         print(f"[SERIAL] GRBL não encontrado ({e}). Modo simulação ativo.", flush=True)
 
-    print("[SERIAL] Sistema físico pronto e aguardando jogadas...", flush=True)
+    print("[SERIAL] Sistema físico pronto (Tabuleiro 400x400mm | Casa 50mm)...", flush=True)
 
     while True:
         try:
             msg = sub_verified.recv_string()
 
-            # Caso 1: Jogada inválida -> Bipe curto de alerta
             if msg.startswith("INVALID_MOVE"):
                 print("[SERIAL] Jogada ilegal detectada! Acionando buzzer...", flush=True)
                 enviar_io(arduino_io, b'E')
 
-            # Caso 2: Jogada válida da Engine -> Movimenta a peça no tabuleiro
             elif msg.startswith("ENGINE_MOVE_VALIDATED"):
                 _, data = msg.split(" ", 1)
                 uci_move, fen = data.split("|")
@@ -130,21 +170,25 @@ def main():
                 x_orig, y_orig = uci_para_mm(origem)
                 x_dest, y_dest = uci_para_mm(destino)
 
-                print(f"\n[SERIAL] Executando {origem} ({x_orig}, {y_orig}) -> {destino} ({x_dest}, {y_dest})", flush=True)
+                # Calcula todos os pontos da trajetória (direta ou pelos corredores)
+                waypoints = calcular_rota_segura(x_orig, y_orig, x_dest, y_dest)
+
+                print(f"\n[SERIAL] Jogada {origem} ({x_orig}, {y_orig}) -> {destino} ({x_dest}, {y_dest})", flush=True)
 
                 # Passo 1: Vai rápido (G0) até a casa de origem com o eletroímã desligado
                 enviar_grbl(arduino_grbl, f"G0 X{x_orig} Y{y_orig}")
                 aguardar_parada_grbl(arduino_grbl)
 
-                # Passo 2: Liga o eletroímã ('M') para prender a peça
+                # Passo 2: Liga o eletroímã ('M')
                 enviar_io(arduino_io, b'M')
                 time.sleep(0.2)
 
-                # Passo 3: Arrasta a peça suavemente (G1 F800) até a casa de destino
-                enviar_grbl(arduino_grbl, f"G1 X{x_dest} Y{y_dest} F{VELOCIDADE_ARRASTO}")
-                aguardar_parada_grbl(arduino_grbl)
+                # Passo 3: Arrasta a peça passando por cada ponto da rota segura
+                for wx, wy in waypoints:
+                    enviar_grbl(arduino_grbl, f"G1 X{wx} Y{wy} F{VELOCIDADE_ARRASTO}")
+                    aguardar_parada_grbl(arduino_grbl)
 
-                # Passo 4: Desliga o eletroímã ('m') para soltar a peça
+                # Passo 4: Desliga o eletroímã ('m')
                 enviar_io(arduino_io, b'm')
                 time.sleep(0.2)
 
