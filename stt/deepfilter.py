@@ -66,7 +66,7 @@ vad_state = np.zeros((2, 1, 128), dtype=np.float32)
 vad_context = np.zeros(CONTEXT_SIZE, dtype=np.float32)
 
 # executa o modelo de voz e calcula se o pedaço de áudio tem voz humana ou volume alto
-def is_speech_silero(audio_chunk, threshold=0.2, vol_threshold=0.12):
+def is_speech_silero(audio_chunk, threshold=0.55, vol_threshold=0.12):
     global vad_state, vad_context
     
     # prepara o áudio juntando com o contexto da janela anterior
