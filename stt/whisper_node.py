@@ -16,6 +16,7 @@ subscriber_machine = context_machine.socket(zmq.SUB)
 subscriber_machine.connect("ipc:///tmp/state_machine.ipc")
 subscriber_machine.setsockopt_string(zmq.SUBSCRIBE, 'PLAYER')
 subscriber_machine.setsockopt_string(zmq.SUBSCRIBE, 'MODEL')
+subscriber_machine.setsockopt_string(zmq.SUBSCRIBE, 'ROBOT_MOVING')
 subscriber_machine.setsockopt_string(zmq.SUBSCRIBE, 'RESET')
 
 # canal onde vai publicar o movimento em texto quando a fala for reconhecida com sucesso
@@ -126,10 +127,11 @@ while True:
                 try:
                     state_msg = subscriber_machine.recv_string(flags=zmq.NOBLOCK)
                     state_tag = state_msg.split()[0] if state_msg else ''
-                    if state_tag.startswith('MODEL'):
-                        current_turn = 'MODEL'
-                    else:
+                    # Só libera transcrição quando for explicitamente PLAYER ou RESET
+                    if state_tag in ('PLAYER', 'RESET'):
                         current_turn = 'PLAYER'
+                    else:
+                        current_turn = 'MODEL'  # Bloqueia em MODEL_THINKING e ROBOT_MOVING
                 except zmq.Again:
                     break
 

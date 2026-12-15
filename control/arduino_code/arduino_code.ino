@@ -1,17 +1,26 @@
 const int pinoBuzzer = 9;
+const int pinoIma = 10;
+
+// Se o módulo relé for Active LOW (liga no LOW), inverta HIGH e LOW abaixo:
+const int IMA_LIGADO = HIGH;
+const int IMA_DESLIGADO = LOW;
 
 void setup() {
   Serial.begin(115200);
+  
   pinMode(pinoBuzzer, OUTPUT);
+  digitalWrite(pinoBuzzer, LOW);
+  
+  pinMode(pinoIma, OUTPUT);
+  digitalWrite(pinoIma, IMA_DESLIGADO); // Garante que nasce desligado
 }
 
 void loop() {
-  // Verifica a serial sem travar o loop principal (ideal para conviver com os motores)
   if (Serial.available() > 0) {
-    char cmd = Serial.read(); // Lê apenas 1 byte instantaneamente
+    char cmd = Serial.read();
 
     if (cmd == 'I') {
-      // 'I' = Inicialização da Rasp (2 bipes curtos)
+      // 'I' = Inicialização (2 bipes curtos)
       tocarBuzzer(100);
       delay(100);
       tocarBuzzer(100);
@@ -23,14 +32,16 @@ void loop() {
       Serial.println("DONE");
     }
     else if (cmd == 'M') {
-      // 'M' = Futuro comando de movimento do plotter (ex: M,e2,e4)
-      String coords = Serial.readStringUntil('\n');
-      // Aqui entrará a lógica do seu repositório de coordenadas
+      // 'M' = Liga eletroímã
+      digitalWrite(pinoIma, IMA_LIGADO);
+      Serial.println("DONE");
+    }
+    else if (cmd == 'm') {
+      // 'm' = Desliga eletroímã
+      digitalWrite(pinoIma, IMA_DESLIGADO);
       Serial.println("DONE");
     }
   }
-
-  // O restante do loop livre para o controle contínuo das coordenadas/motores
 }
 
 void tocarBuzzer(int duracaoMs) {

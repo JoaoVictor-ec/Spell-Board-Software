@@ -8,15 +8,14 @@ PORTA_IO = '/dev/arduino_io'
 BAUD_RATE = 115200
 
 # =====================================================================
-# CALIBRAÇÃO FÍSICA DO TABULEIRO (5 cm = 50 mm por casa -> 400x400 mm)
+# CALIBRAÇÃO FÍSICA DO TABULEIRO (5 cm = 50 mm por casa)
 # =====================================================================
-TAMANHO_CASA_MM = 50.0    # Cada quadrado tem 5 cm (50 mm)
+TAMANHO_CASA_MM = 50.0                # Cada quadrado tem ~5 cm (50 mm)
 MEIA_CASA_MM = TAMANHO_CASA_MM / 2.0  # 25.0 mm (distância do centro até o corredor)
 
-# Distância da origem (0,0) até o centro da casa 'a1'
-# Se o (0,0) ficar na quina exata do tabuleiro 40x40, o centro de 'a1' é 25.0 mm
-OFFSET_X_MM = 25.0        
-OFFSET_Y_MM = 25.0        
+# Distância da origem (0,0) do homing até o centro da primeira casa útil ('a1')
+OFFSET_X_MM = 140.0  # ~14 cm (borda + 2 colunas extras + meia casa)
+OFFSET_Y_MM = 0.0    # Alinhado na origem Y (mude para 25.0 se Y=0 for a borda da casa e não o centro)
 
 VELOCIDADE_ARRASTO = 800  # Velocidade controlada (F800 mm/min) com o eletroímã ligado
 
@@ -61,7 +60,7 @@ def calcular_rota_segura(x_orig, y_orig, x_dest, y_dest):
         (x_dest, y_dest)                   # Entra no centro da casa final
     ]
 
-    # Remove pontos duplicados consecutivos (caso o deslocamento seja de apenas 1 casa na diagonal)
+    # Remove pontos duplicados consecutivos
     rota_limpa = []
     for p in pontos:
         if not rota_limpa or rota_limpa[-1] != p:
@@ -70,14 +69,15 @@ def calcular_rota_segura(x_orig, y_orig, x_dest, y_dest):
     return rota_limpa
 
 
-def enviar_grbl(ser, comando):
-    """Envia uma linha de G-code para o GRBL e aguarda o 'ok'."""
+def enviar_grbl(ser, comando, timeout_cmd=5.0):
+    """Envia uma linha de G-code ou comando de sistema ($H) para o GRBL e aguarda o 'ok'."""
     if not ser:
         print(f"[GRBL SIMULAÇÃO] -> {comando}", flush=True)
         return
 
     ser.write(f"{comando}\n".encode('utf-8'))
-    while True:
+    inicio = time.time()
+    while time.time() - inicio < timeout_cmd:
         resp = ser.readline().decode('utf-8', errors='ignore').strip()
         if resp == 'ok':
             break
@@ -94,6 +94,7 @@ def aguardar_parada_grbl(ser):
 
     time.sleep(0.1)
     while True:
+        ser.reset_input_buffer()
         ser.write(b'?')
         status = ser.readline().decode('utf-8', errors='ignore').strip()
         if 'Idle' in status:
@@ -145,13 +146,15 @@ def main():
         arduino_grbl.reset_input_buffer()
         print(f"[SERIAL] GRBL conectado em {PORTA_GRBL}", flush=True)
 
-        enviar_grbl(arduino_grbl, "$X")   # Destrava alarmes (trocar por "$H" quando houver fim de curso)
-        enviar_grbl(arduino_grbl, "G21")  # Milímetros
-        enviar_grbl(arduino_grbl, "G90")  # Coordenadas absolutas
+        print("[SERIAL] Executando Homing ($H)...", flush=True)
+        enviar_grbl(arduino_grbl, "$H", timeout_cmd=25.0)  # Aguarda até 25s pelo homing completo
+        enviar_grbl(arduino_grbl, "G21")                    # Milímetros
+        enviar_grbl(arduino_grbl, "G90")                    # Coordenadas absolutas
+        print("[SERIAL] Homing concluído! Origem absoluta definida.", flush=True)
     except Exception as e:
         print(f"[SERIAL] GRBL não encontrado ({e}). Modo simulação ativo.", flush=True)
 
-    print("[SERIAL] Sistema físico pronto (Tabuleiro 400x400mm | Casa 50mm)...", flush=True)
+    print("[SERIAL] Sistema físico pronto (Casa 50mm | Offset X: 140mm | Offset Y: 0mm)...", flush=True)
 
     while True:
         try:
