@@ -55,13 +55,16 @@ PHONETIC_FIXES = {
 }
 
 
-# limpa o texto transcrito, aplica as correções e tenta extrair as casas do tabuleiro
+# limpa o texto transcrito, corta alucinações após pontuação e tenta extrair as casas do tabuleiro
 def clean_transcription(text):
     text = text.lower().strip()
     text = re.sub(r'\[.*?\]|\(.*?\)', '', text).strip()
 
+    # descarta qualquer continuação que o whisper inventar após vírgula ou ponto final
+    text = re.split(r'[.,;!?]', text)[0].strip()
+
     # descarta ruídos de respiração e estalos comuns que o whisper transcreve como palavras soltas
-    if not text or text in ['chew.', 'chew', 'you', 'thank you.']:
+    if not text or text in ['chew', 'you', 'thank you', 'thanks']:
         return ''
 
     # substitui os erros fonéticos mapeados
@@ -90,7 +93,12 @@ def load_model_whisper(model_path):
 
     print(f"[WHISPER] Carregando modelo Whisper ({model_path})...", flush=True)
     try:
-        model = Model(model_path, n_threads=4, print_realtime=False)
+        model = Model(
+            model_path,
+            n_threads=4,
+            print_progress=False,
+            print_realtime=False
+        )
         print("[WHISPER] STT pronto com resgate de coordenadas!", flush=True)
         return model
     except Exception as e:
@@ -98,12 +106,26 @@ def load_model_whisper(model_path):
         return None
 
 
-# converte os bytes do áudio para array e manda pro whisper com um prompt de xadrez pra ajudar o contexto
+# converte os bytes do áudio para array e manda pro whisper com vocabulário isolado de xadrez
 def transcribe(whisper_model, audio_bytes):
+    t0 = time.perf_counter()
     audio_array = np.frombuffer(audio_bytes, dtype=np.float32)
-    chess_prompt = "Chess move: pawn e4, knight b1 to c3, e2 e4, bishop c4, rook, queen, king."
-    segments = whisper_model.transcribe(audio_array, initial_prompt=chess_prompt)
+
+    # apenas palavras-chave isoladas (sem jogadas completas para o modelo não copiar)
+    chess_prompt = "pawn, knight, bishop, rook, queen, king, castle, to, captures, check."
+
+    segments = whisper_model.transcribe(
+        audio_array,
+        initial_prompt=chess_prompt,
+        single_segment=True,
+        no_context=True,
+        max_tokens=16,
+        best_of=1
+    )
     raw_text = "".join([segment.text for segment in segments])
+    dt = time.perf_counter() - t0
+    print(f"[WHISPER] ({dt:.2f}s) Bruto: '{raw_text.strip()}'", flush=True)
+
     return clean_transcription(raw_text)
 
 
