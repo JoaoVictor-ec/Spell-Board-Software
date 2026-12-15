@@ -43,6 +43,7 @@ subscriber_machine = context_machine.socket(zmq.SUB)
 subscriber_machine.connect("ipc:///tmp/state_machine.ipc")
 subscriber_machine.setsockopt_string(zmq.SUBSCRIBE, 'PLAYER')
 subscriber_machine.setsockopt_string(zmq.SUBSCRIBE, 'MODEL')
+subscriber_machine.setsockopt_string(zmq.SUBSCRIBE, 'ROBOT_MOVING')
 subscriber_machine.setsockopt_string(zmq.SUBSCRIBE, 'RESET')
 
 # configurações de áudio e tamanho das janelas de tempo pra processar em blocos
@@ -65,7 +66,7 @@ vad_session = ort.InferenceSession(VAD_MODEL_PATH)
 vad_state = np.zeros((2, 1, 128), dtype=np.float32)
 vad_context = np.zeros(CONTEXT_SIZE, dtype=np.float32)
 
-# executa o modelo de voz e calcula se o pedaço de áudio tem voz humana ou volume alto
+# executa o modelo de voz e calcula se o pedaço de áudio tem voz humana e volume mínimo
 def is_speech_silero(audio_chunk, threshold=0.55, vol_threshold=0.12):
     global vad_state, vad_context
     
@@ -87,9 +88,9 @@ def is_speech_silero(audio_chunk, threshold=0.55, vol_threshold=0.12):
     except Exception:
         prob_speech = 0.0
 
-    # calcula o volume pico do bloco de áudio
+    # calcula o volume pico do bloco de áudio e exige ambos os critérios para evitar falsos positivos
     max_vol = float(np.max(np.abs(audio_chunk)))
-    speech_detected = (prob_speech > threshold) or (max_vol > vol_threshold)
+    speech_detected = (prob_speech > threshold) and (max_vol > vol_threshold)
     
     return prob_speech, max_vol, speech_detected
 
@@ -140,7 +141,9 @@ current_turn = 'PLAYER'
 speech_buffer = []
 is_speaking = False
 silence_counter = 0
-MAX_SILENCE_CHUNKS = 25  # espera dar mais ou menos 800ms de silêncio para considerar que a frase acabou
+consecutive_peaks = 0
+MAX_SILENCE_CHUNKS = 25     # espera dar mais ou menos 800ms de silêncio para considerar que a frase acabou
+MIN_CONSECUTIVE_PEAKS = 3   # exige pelo menos 3 leituras seguidas de voz para ignorar picos isolados
 
 last_debug_time = time.time()
 
@@ -154,10 +157,10 @@ try:
                     raw_turn = subscriber_machine.recv_string(flags=zmq.NOBLOCK)
                     state_tag = raw_turn.split()[0] if raw_turn else ''
                     
-                    if state_tag.startswith('MODEL'):
-                        new_turn = 'MODEL'
-                    else:
+                    if state_tag in ('PLAYER', 'RESET'):
                         new_turn = 'PLAYER'
+                    else:
+                        new_turn = 'MODEL'
 
                     # se mudou de turno e não é mais a vez do jogador limpa os buffers de áudio gravados
                     if new_turn != current_turn:
@@ -165,6 +168,8 @@ try:
                         if current_turn != 'PLAYER':
                             speech_buffer.clear()
                             is_speaking = False
+                            silence_counter = 0
+                            consecutive_peaks = 0
                             reset_vad_state()
                 except zmq.Again:
                     break
@@ -182,7 +187,7 @@ try:
                 else:
                     audio_16k = raw_audio
 
-                # verifica se tem fala ou barulho alto no bloco de áudio
+                # verifica se tem fala no bloco de áudio
                 prob_speech, max_vol, speech_detected = is_speech_silero(audio_16k)
 
                 # printa o volume e a probabilidade de fala a cada meio segundo ou quando detecta voz
@@ -190,13 +195,15 @@ try:
                     print(f"[DEBUG ÁUDIO] Vol: {max_vol:.4f} | Prob VAD: {prob_speech:.4f}", flush=True)
                     last_debug_time = time.time()
 
-                # se detectou voz começa a guardar o áudio no buffer
+                # se detectou voz vai acumulando no pré-buffer até confirmar 3 leituras seguidas
                 if speech_detected:
-                    if not is_speaking:
-                        print(f"*** VOZ DETECTADA! (Vol: {max_vol:.2f} | Prob: {prob_speech:.4f}) ***", flush=True)
-                        is_speaking = True
+                    consecutive_peaks += 1
                     speech_buffer.append(audio_16k)
                     silence_counter = 0
+
+                    if not is_speaking and consecutive_peaks >= MIN_CONSECUTIVE_PEAKS:
+                        print(f"*** VOZ DETECTADA! (Vol: {max_vol:.2f} | Prob: {prob_speech:.4f}) ***", flush=True)
+                        is_speaking = True
 
                 # se já estava falando e agora ficou em silêncio vai acumulando a pausa
                 elif is_speaking:
@@ -213,7 +220,13 @@ try:
                         speech_buffer.clear()
                         is_speaking = False
                         silence_counter = 0
+                        consecutive_peaks = 0
                         reset_vad_state()
+
+                # se deu apenas 1 ou 2 picos isolados e voltou ao silêncio, descarta imediatamente
+                elif consecutive_peaks > 0:
+                    speech_buffer.clear()
+                    consecutive_peaks = 0
 
         except Exception as e:
             print(f"[ERRO ÁUDIO]: {e}", flush=True)
